@@ -1,0 +1,8 @@
+{
+  "name": "translate-bridge",
+  "version": "0.1.0",
+  "description": "Mirror one Claude Code session into a dedicated interactive session that translates it into a target language in real time, via native agent-team message injection.",
+  "author": {
+    "name": "kouui"
+  }
+}
