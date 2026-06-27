@@ -49,10 +49,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator, Optional, Tuple
 
-# Keep in sync with plugin.json (the single source of truth for the release
-# version); this mirrors it for `xbridge --version`.
-__version__ = "0.1.0"
-
 POLL_INTERVAL = 1.0  # seconds between transcript scans
 _SUMMARY_MAX = 60
 # Hard cap on a single inbox file. A live consumer keeps its inbox near-empty
@@ -889,7 +885,6 @@ def cmd_unregister(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="xbridge", description="translate-bridge")
-    parser.add_argument("--version", action="version", version=f"xbridge {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_daemon = sub.add_parser("daemon", help="manage the shared daemon")
