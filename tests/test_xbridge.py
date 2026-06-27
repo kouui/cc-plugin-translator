@@ -366,3 +366,95 @@ def test_source_reader_rewrite_resets_but_dedups_seen(tmp_path):
     f.write_text(jline("b", "user", "bee again") + jline("c", "user", "see"), encoding="utf-8")
     # size < offset triggers reset to 0; re-scan skips "b", emits "c".
     assert reader.read_new_units() == [("user", "see")]
+
+
+# ---------------------------------------------------------------------------
+# Translation contract
+# ---------------------------------------------------------------------------
+def test_contract_dir_uses_full_session_id(tmp_path, monkeypatch):
+    """contract_dir is xbridge_dir()/<full session id> (not the first-8 team name)."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    d = xbridge.contract_dir(SESSION)
+    assert d == tmp_path / "xbridge" / SESSION
+    # full id, not the truncated "session-<first8>" form
+    assert d.name == SESSION
+    assert "session-" not in d.name
+
+
+def test_contract_dir_empty_session_raises(tmp_path, monkeypatch):
+    """An empty / whitespace-only session id raises ValueError."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    with pytest.raises(ValueError):
+        xbridge.contract_dir("")
+    with pytest.raises(ValueError):
+        xbridge.contract_dir("   ")
+
+
+def test_contract_file_path(tmp_path, monkeypatch):
+    """contract_file lives under the session dir as session_start_instruction.txt."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    path = xbridge.contract_file(SESSION)
+    assert path == tmp_path / "xbridge" / SESSION / "session_start_instruction.txt"
+    assert str(path).endswith(f"{SESSION}/session_start_instruction.txt")
+
+
+def test_build_contract_includes_lang_and_directives():
+    """The contract text names the target language and the translation directives."""
+    text = xbridge.build_contract("Japanese")
+    assert "Japanese" in text
+    assert "[user]" in text and "[assistant]" in text
+    assert "translate" in text.lower()
+
+
+def test_build_contract_defaults_to_chinese():
+    """Empty / None lang falls back to the default 'Chinese'."""
+    assert "Chinese" in xbridge.build_contract("")
+    assert "Chinese" in xbridge.build_contract(None)
+
+
+def test_write_contract_creates_file_and_round_trips(tmp_path, monkeypatch):
+    """write_contract creates the dir+file, returns the path, and round-trips."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    path = xbridge.write_contract(SESSION, "Japanese")
+    assert path == xbridge.contract_file(SESSION)
+    assert path.is_file()
+    assert path.read_text(encoding="utf-8") == xbridge.build_contract("Japanese")
+
+
+def test_write_contract_overwrites_not_appends(tmp_path, monkeypatch):
+    """Writing twice overwrites the contract rather than appending."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    xbridge.write_contract(SESSION, "Japanese")
+    path = xbridge.write_contract(SESSION, "French")
+    assert path.read_text(encoding="utf-8") == xbridge.build_contract("French")
+    assert "Japanese" not in path.read_text(encoding="utf-8")
+
+
+def test_remove_contract_deletes_file_and_empty_dir(tmp_path, monkeypatch):
+    """remove_contract deletes the contract file and its now-empty session dir."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    xbridge.write_contract(SESSION, "Japanese")
+    cdir = xbridge.contract_dir(SESSION)
+    assert cdir.is_dir()
+    xbridge.remove_contract(SESSION)
+    assert not xbridge.contract_file(SESSION).exists()
+    assert not cdir.exists()
+
+
+def test_remove_contract_is_noop_when_absent(tmp_path, monkeypatch):
+    """Removing a contract that was never written raises no exception."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    xbridge.remove_contract(SESSION)  # must not raise
+    assert not xbridge.contract_dir(SESSION).exists()
+
+
+def test_remove_contract_keeps_dir_with_other_files(tmp_path, monkeypatch):
+    """If the session dir still holds another file, the dir is preserved."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    xbridge.write_contract(SESSION, "Japanese")
+    cdir = xbridge.contract_dir(SESSION)
+    (cdir / "other.txt").write_text("keep me", encoding="utf-8")
+    xbridge.remove_contract(SESSION)
+    assert not xbridge.contract_file(SESSION).exists()  # contract removed
+    assert cdir.is_dir()  # dir kept (non-empty)
+    assert (cdir / "other.txt").exists()
