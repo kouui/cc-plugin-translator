@@ -49,10 +49,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator, Optional, Tuple
 
-__version__ = "0.2.0"
+# Keep in sync with plugin.json (the single source of truth for the release
+# version); this mirrors it for `xbridge --version`.
+__version__ = "0.1.0"
 
 POLL_INTERVAL = 1.0  # seconds between transcript scans
 _SUMMARY_MAX = 60
+# Hard cap on a single inbox file. A live consumer keeps its inbox near-empty
+# (the runtime drains it), so this only bounds a dead/undrained consumer to stop
+# unbounded disk + O(n^2) read-modify-write growth.
+_INBOX_CAP = 500
 
 # Session ids are UUIDs; restrict to a safe charset so a crafted id can never be
 # joined into a filesystem path to escape the state/teams directories.
@@ -212,6 +218,9 @@ def append_inbox_message(
             # ValueError covers json.JSONDecodeError and UnicodeDecodeError.
             arr = []
         arr.append(build_message(text, summary, sender))
+        if len(arr) > _INBOX_CAP:
+            # Undrained (likely dead) consumer: keep only the most recent.
+            arr = arr[-_INBOX_CAP:]
         _atomic_write_json(path, arr)
     return path
 
@@ -343,6 +352,7 @@ class SourceReader:
         # may re-deliver once — an accepted, rare edge for the POC.
         self.seen: set = set()
         self._seen_order: deque = deque()
+        self._pending_eof = False  # set when init couldn't stat; seek EOF on 1st read
 
     def _mark_seen(self, uuid: str) -> bool:
         """Record a uuid; return True if newly seen, False if already seen."""
@@ -360,9 +370,14 @@ class SourceReader:
             st = self.path.stat()
             self.offset = st.st_size
             self.inode = st.st_ino
+            self._pending_eof = False
         except OSError:
+            # File not present yet (e.g. source moved/rotated). Defer EOF seek to
+            # the first successful read so a late-appearing file is not fully
+            # backfilled as "new".
             self.offset = 0
             self.inode = None
+            self._pending_eof = True
 
     def read_new_units(self) -> list:
         """Return new (role, text) units appended since the last read."""
@@ -370,6 +385,13 @@ class SourceReader:
         try:
             st = self.path.stat()
         except OSError:
+            return units
+        if self._pending_eof:
+            # First time the deferred-EOF file appears: seek to its end instead
+            # of backfilling the whole transcript.
+            self.offset = st.st_size
+            self.inode = st.st_ino
+            self._pending_eof = False
             return units
         # Rewrite/truncation detection -> reset and re-scan (uuid dedup guards us).
         if self.inode is not None and (st.st_ino != self.inode or st.st_size < self.offset):
@@ -584,9 +606,19 @@ def _handle_command(state: DaemonState, req: dict) -> dict:
         lang = req.get("lang", "Chinese")
         if not source or not target:
             return {"ok": False, "error": "source and target_session are required"}
+        try:
+            _safe_session_id(target)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        if source == target:
+            # B mirroring itself would feed its own translation output back into
+            # its inbox -> runaway amplification loop.
+            return {"ok": False, "error": "source and target_session must differ"}
         source_path = find_session_path(source)
         if not source_path:
             return {"ok": False, "error": f"no transcript found for source session {source!r}"}
+        if find_session_path(target) == source_path:
+            return {"ok": False, "error": "source transcript belongs to the target session"}
         route = state.add_route(source, source_path, target, lang)
         # Persist the per-session contract so the SessionStart hook can re-inject
         # it after a compaction wipes B's context. A failure here doesn't break

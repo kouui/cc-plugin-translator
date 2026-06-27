@@ -458,3 +458,124 @@ def test_remove_contract_keeps_dir_with_other_files(tmp_path, monkeypatch):
     assert not xbridge.contract_file(SESSION).exists()  # contract removed
     assert cdir.is_dir()  # dir kept (non-empty)
     assert (cdir / "other.txt").exists()
+
+
+# ---------------------------------------------------------------------------
+# Final-review gap tests
+# ---------------------------------------------------------------------------
+
+# 1. Inbox cap -----------------------------------------------------------------
+def test_append_inbox_caps_at_inbox_cap(tmp_path, monkeypatch):
+    """A never-drained inbox is bounded to _INBOX_CAP, keeping the newest msgs."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    _make_team_dir(tmp_path)
+    cap = xbridge._INBOX_CAP
+    total = cap + 5
+    path = None
+    for i in range(total):
+        path = xbridge.append_inbox_message(SESSION, f"msg-{i}", f"s-{i}")
+    arr = json.loads(path.read_text(encoding="utf-8"))
+    assert len(arr) == cap
+    # Oldest were evicted; the last entry is the most recently appended.
+    assert arr[-1]["text"] == f"msg-{total - 1}"
+    assert arr[0]["text"] == f"msg-{total - cap}"
+
+
+# 2. SourceReader deferred-EOF (_pending_eof) ----------------------------------
+def test_source_reader_pending_eof_on_missing_path(tmp_path):
+    """init_at_eof on a missing path defers; the first read seeks EOF (no
+    backfill) and clears the flag, then later appends are delivered."""
+    f = tmp_path / "late.jsonl"  # does not exist yet
+    reader = xbridge.SourceReader(str(f))
+    reader.init_at_eof()
+    assert reader._pending_eof is True
+
+    # File appears with pre-existing content -> first read backfills nothing.
+    f.write_text(jline("u1", "user", "historical"), encoding="utf-8")
+    assert reader.read_new_units() == []
+    assert reader._pending_eof is False
+
+    # Content appended after the deferred EOF seek is delivered.
+    with f.open("a", encoding="utf-8") as fh:
+        fh.write(jline("u2", "user", "fresh"))
+    assert reader.read_new_units() == [("user", "fresh")]
+
+
+# 3. SourceReader malformed input ----------------------------------------------
+def test_source_reader_skips_malformed_and_empty_lines(tmp_path):
+    """Non-JSON and blank lines in the chunk are skipped; valid lines still yield."""
+    f = tmp_path / "a.jsonl"
+    f.write_text("", encoding="utf-8")
+    reader = xbridge.SourceReader(str(f))
+    reader.init_at_eof()
+    with f.open("a", encoding="utf-8") as fh:
+        fh.write(jline("u1", "user", "before"))
+        fh.write("this is not json\n")
+        fh.write("\n")  # blank line
+        fh.write(jline("u2", "user", "after"))
+    assert reader.read_new_units() == [("user", "before"), ("user", "after")]
+
+
+# 4. _deliver_units error isolation --------------------------------------------
+def test_deliver_units_isolates_failing_target(tmp_path, monkeypatch):
+    """If one target raises on append, the other target still receives the unit."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    state = xbridge.DaemonState()
+    source_path = str(tmp_path / "A.jsonl")
+    state.add_route("srcA", source_path, "targetA", "Chinese")
+    state.add_route("srcA", source_path, "targetB", "Chinese")
+
+    delivered = []
+
+    def fake_append(target, body, summary, sender="xbridge"):
+        if target == "targetA":
+            raise RuntimeError("targetA inbox is gone")
+        delivered.append((target, body, summary))
+        return Path("/dev/null")
+
+    monkeypatch.setattr(xbridge, "append_inbox_message", fake_append)
+    xbridge._deliver_units(state, source_path, [("user", "hello")])
+
+    assert delivered == [("targetB", "[user]\nhello", "hello")]
+
+
+# 5. register self-mirror / unsafe-target guards -------------------------------
+def test_register_rejects_self_mirror(tmp_path, monkeypatch):
+    """Registering a route whose source == target is rejected (loop guard)."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    monkeypatch.setattr(xbridge, "find_session_path", lambda s: "/proj/X.jsonl")
+    state = xbridge.DaemonState()
+    resp = xbridge._handle_command(
+        state, {"cmd": "register", "source": "X", "target_session": "X", "lang": "Chinese"}
+    )
+    assert resp["ok"] is False
+
+
+@pytest.mark.parametrize("bad_target", ["a/b", "..", "../escape", "x/../y"])
+def test_register_rejects_unsafe_target(tmp_path, monkeypatch, bad_target):
+    """A target_session with path separators / traversal is rejected."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    monkeypatch.setattr(xbridge, "find_session_path", lambda s: "/proj/src.jsonl")
+    state = xbridge.DaemonState()
+    resp = xbridge._handle_command(
+        state,
+        {"cmd": "register", "source": "srcid", "target_session": bad_target, "lang": "Chinese"},
+    )
+    assert resp["ok"] is False
+
+
+def test_register_accepts_distinct_resolvable_sessions(tmp_path, monkeypatch):
+    """source != target, both resolvable to different transcripts -> ok=True."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    paths = {"srcid": "/proj/a.jsonl", "tgtid": "/proj/b.jsonl"}
+    monkeypatch.setattr(xbridge, "find_session_path", lambda s: paths.get(s))
+    state = xbridge.DaemonState()
+    resp = xbridge._handle_command(
+        state,
+        {"cmd": "register", "source": "srcid", "target_session": "tgtid", "lang": "Chinese"},
+    )
+    assert resp["ok"] is True
+    assert resp["route"]["source"] == "srcid"
+    assert resp["route"]["target_session"] == "tgtid"
+    # The per-session contract was written as a side effect.
+    assert xbridge.contract_file("tgtid").is_file()

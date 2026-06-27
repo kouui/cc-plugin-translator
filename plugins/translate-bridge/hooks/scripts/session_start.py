@@ -18,8 +18,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
+
+# Session ids are UUIDs; refuse anything that could escape the xbridge dir when
+# joined into a path (defense-in-depth; the input is runtime-provided/trusted).
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9-]+$")
 
 
 def main() -> None:
@@ -28,7 +33,7 @@ def main() -> None:
     except (ValueError, OSError):
         return
     session_id = data.get("session_id") if isinstance(data, dict) else None
-    if not session_id:
+    if not session_id or not _SAFE_SESSION_RE.match(session_id):
         return
 
     claude_home = Path(os.environ.get("CLAUDE_HOME", Path.home() / ".claude"))
