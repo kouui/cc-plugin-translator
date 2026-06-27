@@ -1,0 +1,40 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+*.spec
+
+# Virtual environments
+.venv
+
+# mypy
+.mypy_cache/
+
+# ruff
+.ruff_cache/
+
+# prompt files
+.github/*-instructions.md
+.github/STYLE_GUIDE*.md
+instructions/
+reference/
+tmp/
+backup/
+
+# data
+data/
+output/
+outputs/
+debug/
+logs/
+
+# keys
+.env
+.credentials/
+
+# claude code related
+.claude/
+CLAUDE.md
