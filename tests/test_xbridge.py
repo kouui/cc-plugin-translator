@@ -1,0 +1,368 @@
+"""Unit tests for the pure/deterministic parts of the xbridge single-file script.
+
+The target is an executable Python file without a .py extension, so it is loaded
+via importlib. We deliberately avoid the asyncio daemon / unix-socket surface and
+focus on the deterministic helpers and the SourceReader state machine.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+# ---------------------------------------------------------------------------
+# Load the script (xbridge.py) as a module by path.
+# ---------------------------------------------------------------------------
+XB = Path(__file__).resolve().parents[1] / "plugins/translate-bridge/skills/translate-bridge/scripts/xbridge.py"
+
+
+def _load_xbridge():
+    spec = importlib.util.spec_from_file_location("xbridge", XB)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+xbridge = _load_xbridge()
+
+
+# ---------------------------------------------------------------------------
+# Helpers for building transcript jsonl lines.
+# ---------------------------------------------------------------------------
+def jline(uuid, role, content, etype=None, **extra):
+    """Serialize one transcript entry (with trailing newline)."""
+    entry = {
+        "type": etype or role,
+        "uuid": uuid,
+        "message": {"role": role, "content": content},
+    }
+    entry.update(extra)
+    return json.dumps(entry) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# team_name_for_session
+# ---------------------------------------------------------------------------
+def test_team_name_uses_first_eight_chars_of_uuid():
+    """A full session UUID maps to session-<first 8 chars> (which is the first
+    UUID segment for standard UUIDs)."""
+    assert (
+        xbridge.team_name_for_session("27ee5de1-c1ac-498d-b759-83e226d445c0")
+        == "session-27ee5de1"
+    )
+
+
+def test_team_name_normalizes_uppercase_to_lowercase():
+    """Uppercase hex in the UUID is lowercased before forming the team name."""
+    assert (
+        xbridge.team_name_for_session("27EE5DE1-C1AC-498D-B759-83E226D445C0")
+        == "session-27ee5de1"
+    )
+
+
+def test_team_name_empty_string_raises_value_error():
+    """An empty / whitespace-only session id has no usable prefix -> ValueError."""
+    with pytest.raises(ValueError):
+        xbridge.team_name_for_session("")
+    with pytest.raises(ValueError):
+        xbridge.team_name_for_session("   ")
+
+
+# ---------------------------------------------------------------------------
+# now_iso
+# ---------------------------------------------------------------------------
+def test_now_iso_matches_native_format():
+    """Timestamp matches the native millisecond-precision UTC Z format."""
+    assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", xbridge.now_iso())
+
+
+# ---------------------------------------------------------------------------
+# _content_texts
+# ---------------------------------------------------------------------------
+def test_content_texts_yields_plain_string():
+    """A plain string content is a single translatable unit."""
+    assert list(xbridge._content_texts("hello")) == ["hello"]
+
+
+def test_content_texts_skips_whitespace_only_string():
+    """Whitespace-only string content yields nothing."""
+    assert list(xbridge._content_texts("   \n\t ")) == []
+
+
+def test_content_texts_yields_text_blocks_from_list():
+    """`text` blocks in a content list are yielded in order."""
+    content = [
+        {"type": "text", "text": "first"},
+        {"type": "text", "text": "second"},
+    ]
+    assert list(xbridge._content_texts(content)) == ["first", "second"]
+
+
+def test_content_texts_skips_non_text_blocks():
+    """tool_use / tool_result / thinking blocks are not translatable."""
+    content = [
+        {"type": "tool_use", "name": "Bash", "input": {}},
+        {"type": "tool_result", "content": "stdout"},
+        {"type": "thinking", "thinking": "secret"},
+        {"type": "text", "text": "keep me"},
+    ]
+    assert list(xbridge._content_texts(content)) == ["keep me"]
+
+
+def test_content_texts_skips_empty_text_blocks():
+    """Empty / whitespace-only text blocks are dropped."""
+    content = [
+        {"type": "text", "text": ""},
+        {"type": "text", "text": "   "},
+        {"type": "text", "text": "real"},
+    ]
+    assert list(xbridge._content_texts(content)) == ["real"]
+
+
+# ---------------------------------------------------------------------------
+# iter_translatable_units
+# ---------------------------------------------------------------------------
+def test_iter_units_user_plain_text():
+    """A user entry with string content yields one ('user', text) unit."""
+    entry = {"type": "user", "message": {"role": "user", "content": "hi there"}}
+    assert list(xbridge.iter_translatable_units(entry)) == [("user", "hi there")]
+
+
+def test_iter_units_user_tool_result_yields_nothing():
+    """A user entry that only carries a tool_result block is not translatable."""
+    entry = {
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "tool_result", "content": "ok"}]},
+    }
+    assert list(xbridge.iter_translatable_units(entry)) == []
+
+
+def test_iter_units_assistant_text_and_tool_use_yields_only_text():
+    """For an assistant turn mixing text and tool_use, only the text survives."""
+    entry = {
+        "type": "assistant",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "let me run that"},
+                {"type": "tool_use", "name": "Bash", "input": {}},
+            ],
+        },
+    }
+    assert list(xbridge.iter_translatable_units(entry)) == [
+        ("assistant", "let me run that")
+    ]
+
+
+def test_iter_units_assistant_thinking_only_yields_nothing():
+    """A thinking-only assistant turn produces no translatable units."""
+    entry = {
+        "type": "assistant",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "thinking", "thinking": "hmm"}],
+        },
+    }
+    assert list(xbridge.iter_translatable_units(entry)) == []
+
+
+def test_iter_units_sidechain_skipped():
+    """Subagent (isSidechain) entries are skipped entirely."""
+    entry = {
+        "type": "user",
+        "isSidechain": True,
+        "message": {"role": "user", "content": "subagent text"},
+    }
+    assert list(xbridge.iter_translatable_units(entry)) == []
+
+
+def test_iter_units_non_user_assistant_type_skipped():
+    """Entries whose type is not user/assistant (e.g. summary) are skipped."""
+    entry = {"type": "summary", "message": {"role": "user", "content": "x"}}
+    assert list(xbridge.iter_translatable_units(entry)) == []
+
+
+def test_iter_units_message_not_dict_skipped():
+    """A malformed entry whose message is not a dict yields nothing."""
+    entry = {"type": "user", "message": "not-a-dict"}
+    assert list(xbridge.iter_translatable_units(entry)) == []
+
+
+# ---------------------------------------------------------------------------
+# build_message
+# ---------------------------------------------------------------------------
+def test_build_message_shape_and_defaults():
+    """The message object carries the native fields, read=False, default sender."""
+    msg = xbridge.build_message("body text", "short summary")
+    assert set(msg) == {"from", "text", "summary", "timestamp", "type", "read"}
+    assert msg["from"] == "xbridge"
+    assert msg["text"] == "body text"
+    assert msg["summary"] == "short summary"
+    assert msg["type"] == "message"
+    assert msg["read"] is False
+    assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", msg["timestamp"])
+
+
+def test_build_message_respects_sender():
+    """A custom sender is preserved in the `from` field."""
+    msg = xbridge.build_message("t", "s", sender="alice")
+    assert msg["from"] == "alice"
+
+
+# ---------------------------------------------------------------------------
+# format_delivery
+# ---------------------------------------------------------------------------
+def test_format_delivery_body_is_role_tagged():
+    """The body prefixes the text with a [role] tag on its own line."""
+    body, _ = xbridge.format_delivery("user", "hello world")
+    assert body == "[user]\nhello world"
+
+
+def test_format_delivery_summary_collapses_whitespace_and_truncates():
+    """The summary collapses internal whitespace and is capped at _SUMMARY_MAX."""
+    text = "a   b\n\tc " + "x" * 200
+    _, summary = xbridge.format_delivery("assistant", text)
+    assert summary.startswith("a b c")
+    assert "\n" not in summary and "\t" not in summary
+    assert len(summary) == xbridge._SUMMARY_MAX
+
+
+def test_format_delivery_empty_text_summary_placeholder():
+    """Empty text yields the '(translate)' placeholder summary."""
+    body, summary = xbridge.format_delivery("user", "")
+    assert body == "[user]\n"
+    assert summary == "(translate)"
+
+
+# ---------------------------------------------------------------------------
+# append_inbox_message
+# ---------------------------------------------------------------------------
+SESSION = "27ee5de1-c1ac-498d-b759-83e226d445c0"
+
+
+def _make_team_dir(claude_home: Path, session_id: str = SESSION) -> Path:
+    """Create the native team directory tree for a session under CLAUDE_HOME."""
+    team = xbridge.team_name_for_session(session_id)
+    team_root = claude_home / "teams" / team
+    team_root.mkdir(parents=True, exist_ok=True)
+    return team_root
+
+
+def test_append_inbox_missing_team_raises(tmp_path, monkeypatch):
+    """Writing to a session with no native team dir raises FileNotFoundError."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    with pytest.raises(FileNotFoundError):
+        xbridge.append_inbox_message(SESSION, "text", "summary")
+
+
+def test_append_inbox_appends_message(tmp_path, monkeypatch):
+    """With the team dir present, a message is written into the lead inbox."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    _make_team_dir(tmp_path)
+    path = xbridge.append_inbox_message(SESSION, "hello", "hi")
+    arr = json.loads(path.read_text(encoding="utf-8"))
+    assert len(arr) == 1
+    assert arr[0]["text"] == "hello"
+    assert arr[0]["type"] == "message"
+
+
+def test_append_inbox_two_calls_append_two(tmp_path, monkeypatch):
+    """Two appends accumulate two messages in order."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    _make_team_dir(tmp_path)
+    xbridge.append_inbox_message(SESSION, "first", "1")
+    path = xbridge.append_inbox_message(SESSION, "second", "2")
+    arr = json.loads(path.read_text(encoding="utf-8"))
+    assert [m["text"] for m in arr] == ["first", "second"]
+
+
+def test_append_inbox_writes_raw_non_ascii_utf8(tmp_path, monkeypatch):
+    """Non-ASCII (Japanese) text is stored raw (not \\u escaped) and round-trips."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    _make_team_dir(tmp_path)
+    jp = "こんにちは世界"
+    path = xbridge.append_inbox_message(SESSION, jp, "挨拶")
+    raw = path.read_text(encoding="utf-8")
+    assert jp in raw  # raw, non-escaped non-ASCII
+    assert "\\u" not in raw
+    arr = json.loads(raw)
+    assert arr[0]["text"] == jp
+
+
+def test_append_inbox_lock_lives_at_team_root_not_inboxes(tmp_path, monkeypatch):
+    """The filelock sits at team root as .xbridge.lock, never inside inboxes/."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    team_root = _make_team_dir(tmp_path)
+    xbridge.append_inbox_message(SESSION, "x", "s")
+    inboxes = team_root / "inboxes"
+    assert list(inboxes.glob("*.lock")) == []
+    assert (team_root / ".xbridge.lock").exists()
+
+
+# ---------------------------------------------------------------------------
+# SourceReader
+# ---------------------------------------------------------------------------
+def test_source_reader_init_at_eof_returns_empty_until_appended(tmp_path):
+    """init_at_eof skips existing content; nothing is read until new lines land."""
+    f = tmp_path / "a.jsonl"
+    f.write_text(jline("u1", "user", "old line"), encoding="utf-8")
+    reader = xbridge.SourceReader(str(f))
+    reader.init_at_eof()
+    assert reader.read_new_units() == []  # historical content not backfilled
+
+    with f.open("a", encoding="utf-8") as fh:
+        fh.write(jline("u2", "user", "new line"))
+    assert reader.read_new_units() == [("user", "new line")]
+
+
+def test_source_reader_partial_line_not_consumed_until_newline(tmp_path):
+    """A line without a trailing newline is buffered, not emitted, until complete."""
+    f = tmp_path / "a.jsonl"
+    f.write_text(jline("u1", "user", "first"), encoding="utf-8")
+    reader = xbridge.SourceReader(str(f))
+    reader.init_at_eof()
+
+    full = jline("u2", "user", "partial then complete")
+    with f.open("a", encoding="utf-8") as fh:
+        fh.write(full[:-1])  # everything except the trailing "\n"
+    assert reader.read_new_units() == []  # incomplete line: wait
+
+    with f.open("a", encoding="utf-8") as fh:
+        fh.write("\n")
+    assert reader.read_new_units() == [("user", "partial then complete")]
+
+
+def test_source_reader_uuid_dedup(tmp_path):
+    """The same uuid appearing twice is emitted only once."""
+    f = tmp_path / "a.jsonl"
+    f.write_text("", encoding="utf-8")
+    reader = xbridge.SourceReader(str(f))
+    reader.init_at_eof()
+    with f.open("a", encoding="utf-8") as fh:
+        fh.write(jline("dup", "user", "one"))
+        fh.write(jline("dup", "user", "two"))
+    assert reader.read_new_units() == [("user", "one")]
+
+
+def test_source_reader_rewrite_resets_but_dedups_seen(tmp_path):
+    """A shorter rewrite re-scans from 0 yet skips already-seen uuids and emits
+    only genuinely new ones."""
+    f = tmp_path / "a.jsonl"
+    # A long historical line so the later rewrite is guaranteed smaller.
+    f.write_text(jline("old", "user", "x" * 500), encoding="utf-8")
+    reader = xbridge.SourceReader(str(f))
+    reader.init_at_eof()  # offset = size of the long line; seen empty
+
+    # Append a line we DO read -> it enters `seen`.
+    with f.open("a", encoding="utf-8") as fh:
+        fh.write(jline("b", "user", "bee"))
+    assert reader.read_new_units() == [("user", "bee")]
+
+    # Rewrite the file shorter: a seen uuid + a brand new uuid.
+    f.write_text(jline("b", "user", "bee again") + jline("c", "user", "see"), encoding="utf-8")
+    # size < offset triggers reset to 0; re-scan skips "b", emits "c".
+    assert reader.read_new_units() == [("user", "see")]
